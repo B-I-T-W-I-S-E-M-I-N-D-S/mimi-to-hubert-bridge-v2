@@ -310,6 +310,13 @@ class AlignmentLoss(nn.Module):
         if mask is not None:
             phone_labels = phone_labels.masked_fill(~mask, -100)
 
+        # Guard: if every label is the ignore index (-100), cross_entropy returns
+        # nan (0/0). Return a zero loss instead so total is not contaminated.
+        valid = (phone_labels != -100)
+        if not valid.any():
+            zero = pred.new_zeros(1).squeeze()
+            return zero, {"alignment": 0.0}
+
         loss = F.cross_entropy(
             logits.view(-1, logits.size(-1)),
             phone_labels.view(-1),

@@ -738,11 +738,18 @@ class MimiHuBERTDataset(Dataset):
     def _get_or_cache(self, audio_path: str, key: str, extractor_fn):
         cp = self._cache_path(audio_path, key)
         if self.cache_features and cp.exists():
-            return torch.load(cp, map_location="cpu", weights_only=True)
+            try:
+                # weights_only=False is required: prosody cache stores a tuple,
+                # which weights_only=True refuses to deserialize. All cache files
+                # are produced by this codebase so the risk is acceptable.
+                return torch.load(cp, map_location="cpu", weights_only=False)
+            except Exception:
+                cp.unlink(missing_ok=True)   # corrupted — regenerate below
         result = extractor_fn()
         if self.cache_features:
             torch.save(result, cp)
         return result
+
 
     def __len__(self):
         return len(self.samples)
@@ -752,22 +759,19 @@ class MimiHuBERTDataset(Dataset):
         audio_path = sample["audio_path"]
 
         # --- Load audio at native sample rate ---
-        # Both extractors resample internally to their required rate.
         wav, native_sr = self._load_audio(audio_path)  # (1, N) at native_sr
 
         # For prosody (pyworld/librosa), we need a numpy array at 16 kHz
-        # since that's what HuBERT uses and it's the natural working SR.
         if native_sr != self.sr:
             if TORCHAUDIO_OK:
                 wav_16k = torchaudio.functional.resample(wav, native_sr, self.sr)
             else:
-                wav_16k = wav  # fallback; prosody extractors handle resampling
+                wav_16k = wav
         else:
             wav_16k = wav
-        wav_np = wav_16k.squeeze().numpy()    # 1-D float32 at 16 kHz for prosody
+        wav_np = wav_16k.squeeze().numpy()
 
         # --- Mimi tokens ---
-        # MimiExtractor.extract() resamples from native_sr → 24,000 Hz internally.
         tokens = self._get_or_cache(
             audio_path, "mimi",
             lambda: self._get_mimi().extract(wav, native_sr)
@@ -794,22 +798,57 @@ class MimiHuBERTDataset(Dataset):
         tokens = tokens[:T_min]           # (T_m, 8) at 12.5 Hz
         hubert = hubert[:T_min * 2]       # (2*T_m, feat_dim) at 25 Hz
 
-        # --- Prosody ---
-        f0, energy, voiced = extract_f0_energy(
-            wav_np, self.sr, self.hop_length
-        )
-        # Resample prosody to 25 Hz (bridge output rate = Ditto HuBERT rate)
+        # --- Prosody (F0 + energy) — CACHED to avoid per-epoch pyworld cost ---
+        # pyworld/librosa F0 extraction takes 50-200 ms per file. Without caching
+        # this runs on CPU for every sample every epoch, starving the GPUs.
+        # We cache (f0, energy, voiced) as a tuple with a T_h-keyed suffix so that
+        # if T_h changes (e.g. after rate changes) the cache is regenerated cleanly.
         T_h = T_min * 2
-        f0     = torch.from_numpy(self._resample_array(f0, T_h))
-        energy = torch.from_numpy(self._resample_array(energy, T_h))
-        voiced = torch.from_numpy(self._resample_array(voiced.astype(np.float32), T_h) > 0.5)
+
+        def _extract_prosody():
+            f0_np, energy_np, voiced_np = extract_f0_energy(
+                wav_np, self.sr, self.hop_length
+            )
+            f0_r     = torch.from_numpy(self._resample_array(f0_np,     T_h))
+            energy_r = torch.from_numpy(self._resample_array(energy_np, T_h))
+            voiced_r = torch.from_numpy(
+                self._resample_array(voiced_np.astype(np.float32), T_h) > 0.5
+            )
+            return (f0_r, energy_r, voiced_r)
+
+        prosody_cached = self._get_or_cache(
+            audio_path + f"_L{T_h}", "prosody",
+            _extract_prosody,
+        )
+
+        if isinstance(prosody_cached, tuple) and len(prosody_cached) == 3:
+            f0, energy, voiced = prosody_cached
+        else:
+            # Stale non-tuple cache entry — recompute
+            f0_np, energy_np, voiced_np = extract_f0_energy(
+                wav_np, self.sr, self.hop_length
+            )
+            f0     = torch.from_numpy(self._resample_array(f0_np,     T_h))
+            energy = torch.from_numpy(self._resample_array(energy_np, T_h))
+            voiced = torch.from_numpy(
+                self._resample_array(voiced_np.astype(np.float32), T_h) > 0.5
+            )
+
 
         # --- Optional phoneme labels ---
+        # We only include phone_labels when they are genuinely populated
+        # (i.e. from a forced-alignment source). When missing from the manifest
+        # we set phone_labels=None so collate_fn skips AlignmentLoss entirely,
+        # preventing F.cross_entropy from receiving all-padding tensors and
+        # returning nan (which would corrupt the total loss).
         phone_labels = None
         if "phone_labels" in sample:
-            phone_labels = torch.tensor(sample["phone_labels"][:T_h], dtype=torch.long)
-            if len(phone_labels) < T_h:
-                phone_labels = F.pad(phone_labels, (0, T_h - len(phone_labels)), value=-100)
+            pl = torch.tensor(sample["phone_labels"][:T_h], dtype=torch.long)
+            if len(pl) < T_h:
+                pl = F.pad(pl, (0, T_h - len(pl)), value=-100)
+            # Only keep if there is at least one valid label (not all -100)
+            if (pl != -100).any():
+                phone_labels = pl
 
         return {
             "tokens":       tokens,           # (T_m, 8) int64

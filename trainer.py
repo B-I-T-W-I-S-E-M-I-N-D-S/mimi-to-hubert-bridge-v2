@@ -316,10 +316,9 @@ class Trainer:
             if self.world_size > 1 else None
         )
 
-        # num_workers: saturate IO without over-subscribing CPU
-        # 4 workers per GPU is a solid default on RunPod instances
-        num_workers = min(d_cfg.get("num_workers", 4), 4) * max(1, self.world_size // 4)
-        num_workers = max(num_workers, 4)
+        # num_workers: each GPU rank gets its own pool of workers.
+        # 4 workers per GPU is a solid default; DataLoader clamps to CPU count.
+        num_workers = d_cfg.get("num_workers", 4)
 
         train_loader = DataLoader(
             train_ds,
@@ -545,9 +544,11 @@ class Trainer:
                     if self.is_main and self.global_step % 100 == 0:
                         avg = {k: v / n_steps for k, v in epoch_logs.items()}
                         lr  = self.opt_g.param_groups[0]["lr"]
+                        total_v = avg.get('total', float('nan'))
+                        total_s = f"{total_v:.4f}" if total_v == total_v else "nan"
                         logger.info(
                             f"Step {self.global_step:6d} | epoch {epoch+1}/{num_epochs} | "
-                            f"loss={avg.get('total', 0):.4f} | lr={lr:.2e} | "
+                            f"loss={total_s} | lr={lr:.2e} | "
                             f"elapsed={time.time()-t0:.0f}s"
                         )
                         self._log(step_logs, "train")
@@ -557,11 +558,17 @@ class Trainer:
             if self.is_main:
                 self._log(val_logs, "val")
                 val_mse = val_logs.get("recon_mse", math.inf)
+                # Build readable log line; skip nan values gracefully
+                parts = []
+                for k, v in val_logs.items():
+                    if k == "recon_mse":
+                        continue
+                    if v != v:   # nan check
+                        parts.append(f"{k}=nan")
+                    else:
+                        parts.append(f"{k}={v:.4f}")
                 logger.info(
-                    f"[Epoch {epoch+1:3d}] val_mse={val_mse:.5f} | "
-                    + " | ".join(
-                        f"{k}={v:.4f}" for k, v in val_logs.items() if k != "recon_mse"
-                    )
+                    f"[Epoch {epoch+1:3d}] val_mse={val_mse:.5f} | " + " | ".join(parts)
                 )
 
                 # ── Checkpointing ─────────────────────────────────────────────
